@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Algo Lab - take / skip model for paper trading
 
 ## Run
@@ -17,3 +18,6 @@ Repeat once per timeframe. Daily goes in the main slot; 1H and 30m go in the opt
              NumPy neural net (back-prop + gradient descent), 4 sklearn models, walk-forward CV, significance test, report
 - app.py     Streamlit UI
 - tests/     pattern definitions, no-look-ahead, gradient check, label rules, CSV formats
+=======
+# Quant_exchange
+>>>>>>> 8942658cda402c8fa17af837235e16a0b9781471
