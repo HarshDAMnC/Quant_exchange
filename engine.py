@@ -1062,9 +1062,15 @@ def run_multi(stocks: Dict[str, pd.DataFrame], cfg: Optional[Config] = None,
     unique_dates=np.unique(dates_all); hidx=int(np.floor(len(unique_dates)*(1.0-cfg.holdout_fraction)))
     if hidx<=30 or hidx>=len(unique_dates)-10: raise ValueError("Not enough unique trading dates for development and final holdout.")
     hstart=unique_dates[hidx]
-    purge_days=pd.Timedelta(days=int((cfg.horizon+1)*1.6))
-    dev_mask=dates_all<(hstart-purge_days)
     hold_mask=dates_all>=hstart
+    # Purge the final horizon matured signal rows separately for every stock.
+    # This is safer than a fixed calendar-day gap when listings have missing sessions.
+    dev_mask=np.zeros(len(dates_all),dtype=bool)
+    for stock_name in np.unique(stocks_all):
+        stock_rows=np.flatnonzero(stocks_all==stock_name)  # sorted by date in pool
+        split_pos=int(np.searchsorted(dates_all[stock_rows],hstart,side="left"))
+        safe_rows=max(0,split_pos-cfg.horizon)
+        dev_mask[stock_rows[:safe_rows]]=True
     didx,hrow=np.where(dev_mask)[0],np.where(hold_mask)[0]
     X_dev,y_dev=X_all[didx],y_all[didx]; ret_dev,dates_dev,stocks_dev=ret_all[didx],dates_all[didx],stocks_all[didx]
     X_hold,y_hold,ret_hold=X_all[hrow],y_all[hrow],ret_all[hrow]
