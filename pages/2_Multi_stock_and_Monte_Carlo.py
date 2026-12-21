@@ -59,7 +59,8 @@ if run:
         bar = st.progress(0.0, text="Starting...")
         res = E.run_multi(stocks, cfg, progress=lambda f, m: bar.progress(min(f, 1.0), text=m))
         bar.empty()
-        capped = E.capacity_filter(res.trades, max_pos)
+        calendar = np.unique(np.concatenate([df.index.values for df in stocks.values()]))
+        capped = E.capacity_filter(res.trades, max_pos, trading_dates=calendar)
         mc = E.monte_carlo(capped.ret.values, alloc=alloc, n_sims=sims, block=block, ruin_dd=ruin) if len(capped) >= 8 else None
         st.session_state["multi"] = (res, capped, mc, alloc, max_pos)
     except Exception as ex:
@@ -70,7 +71,7 @@ if "multi" not in st.session_state:
     st.stop()
 res, capped, mc, alloc, max_pos = st.session_state["multi"]
 cfg = res.cfg
-t_sig, t_mod, t_mc, t_drv, t_help = st.tabs(["Signals per stock", "Pooled models", "Monte Carlo", "What drives it", "Read this"])
+t_sig, t_mod, t_hold, t_mc, t_drv, t_help = st.tabs(["Signals per stock", "Pooled models", "Final holdout", "Monte Carlo", "What drives it", "Read this"])
 
 with t_sig:
     for n in res.notes:
@@ -98,6 +99,19 @@ with t_mod:
     if len(res.nn_loss):
         st.plotly_chart(go.Figure(go.Scatter(y=res.nn_loss)).update_layout(title="Neural-net loss (final fit)", height=300, margin=dict(t=40),
                                                                            xaxis_title="epoch"), width="stretch")
+
+with t_hold:
+    h = res.holdout_summary
+    st.write(f"Chronological holdout: **{h['start']} to {h['end']}**, with a full holding-period purge gap before it.")
+    st.dataframe(h["model_table"].style.format({"AUC":"{:.3f}","Log-loss":"{:.3f}","Brier":"{:.3f}"}),width="stretch")
+    a,b,c=st.columns(3)
+    a.metric("Selected model holdout AUC",f"{h['best_auc']:.3f}")
+    b.metric("Ensemble Brier",f"{h['ensemble_brier']:.3f}")
+    c.metric("Ensemble log-loss",f"{h['ensemble_log_loss']:.3f}")
+    ss,baseline=h["take_stats"],h["baseline"]
+    st.write(f"Matched best-model + ensemble threshold rule: TAKE {ss['n']} trades, win rate {ss['win_rate']:.1%}, mean net return {ss['avg']:.2%}.")
+    st.write(f"Take-every-entry baseline: {baseline['n']} trades, win rate {baseline['win_rate']:.1%}, mean net return {baseline['avg']:.2%}.")
+    st.warning("One holdout is evidence, not proof. Cross-stock correlations and overlapping labels reduce the effective sample size.")
 
 with t_mc:
     if mc is None:
