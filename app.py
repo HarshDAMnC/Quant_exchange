@@ -72,8 +72,8 @@ if res is None:
 cfg, v, ds = res.cfg, res.verdict, res.dataset
 daily = ds.daily
 plan = E.trade_plan(res)
-tab_v, tab_tf, tab_ch, tab_m, tab_f, tab_h = st.tabs(
-    ["Verdict", "Timeframes", "Chart", "Models", "What drives it", "Method & caveats"])
+tab_v, tab_tf, tab_ch, tab_m, tab_hld, tab_f, tab_h = st.tabs(
+    ["Verdict", "Timeframes", "Chart", "Models", "Final holdout", "What drives it", "Method & caveats"])
 
 # --------------------------------------------------------------------------- verdict
 with tab_v:
@@ -215,9 +215,27 @@ with tab_f:
                      .style.format({"Win rate after": "{:.0%}", "Avg net return": "{:.2%}"}), width="stretch")
         st.caption("Single patterns appear a handful of times, so these rates are anecdotes, not evidence.")
 
+# --------------------------------------------------------------------------- final holdout
+with tab_hld:
+    h = res.holdout_summary
+    st.write(f"Untouched chronological test window: **{h['start']} to {h['end']}** ({h['samples']} matured trade labels). "
+             "The best model was selected using development-period walk-forward results only.")
+    st.dataframe(h["model_table"].style.format({"AUC":"{:.3f}","Log-loss":"{:.3f}","Brier":"{:.3f}"}),width="stretch")
+    a,b,c=st.columns(3)
+    a.metric("Best-model holdout AUC",f"{h['best_auc']:.3f}")
+    b.metric("Ensemble Brier score",f"{h['ensemble_brier']:.3f}")
+    c.metric("Ensemble log-loss",f"{h['ensemble_log_loss']:.3f}")
+    hs,bs=h["take_stats"],h["baseline"]
+    st.write(f"**Matched decision rule:** best-model P(win) >= {h['threshold']:.0%} AND ensemble mean >= {h['threshold']:.0%}.")
+    st.write(f"TAKE: {hs['n']} trades, win rate {hs['win_rate']:.1%}, average net return {hs['avg']:.2%}.")
+    st.write(f"Baseline (every holdout entry): {bs['n']} trades, win rate {bs['win_rate']:.1%}, average net return {bs['avg']:.2%}.")
+    st.warning("This is one historical holdout, not proof of future performance. Trade labels overlap, so the effective number of independent episodes is smaller than the row count.")
+
 # --------------------------------------------------------------------------- method
 with tab_h:
     st.markdown(f"""
+**Validation design.** Development walk-forward folds use chronological Platt calibration. A separate final holdout is not used for model selection or calibration. A full holding-period gap prevents development labels from resolving inside holdout bars. Live models are refit on all matured labels only after holdout scores are computed.
+
 **Label.** A signal at the close of day *t* enters at the *next open*.  The trade wins if the net return is positive:
 target {cfg.tp:.0%} / stop {cfg.sl:.0%} (stop assumed first if both are touched in one candle; gaps fill at the open), otherwise exit at the close of
 day {cfg.horizon}.  Round-trip cost {cfg.cost:.2%} is deducted.
@@ -234,7 +252,7 @@ with momentum, L2), Gradient Boosting, Random Forest, Extra Trees, Logistic Regr
 - Consecutive days share the same future, so labels are heavily autocorrelated.  {len(res.y)} samples behave like roughly {max(1, len(res.y) // cfg.horizon)} independent trades.
   The ± on AUC ignores this and is too optimistic - the circular-shift p-value is the fairer check.
 - One year of one stock is one market regime.  Edge found here may vanish in a different regime.
-- Model choice and the NN's L2 were tuned on the same walk-forward folds, so reported scores are slightly optimistic.
+- Do not repeatedly tune against the final holdout. Repeated inspection turns it into another validation set.
 - Company profits / fundamentals are not in an OHLC export and are not used.
 - Intraday timeframes only help if you supply 1H / 30m files covering the same dates; otherwise they are skipped.
 - This is a research aid for paper trading, not advice.
