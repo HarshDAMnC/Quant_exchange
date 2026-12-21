@@ -771,7 +771,7 @@ def run_pipeline(daily: pd.DataFrame, intraday: Optional[Dict[str, pd.DataFrame]
     holdout_summary={"start":X_hold.index[0].date().isoformat(),"end":X_hold.index[-1].date().isoformat(),
         "samples":int(len(X_hold)),"best_model":best,"best_auc":float(hold_table.loc[best,"AUC"]),
         "ensemble_brier":float(brier_score_loss(y_hold,pmean_hold)),
-        "ensemble_log_loss":float(log_loss(y_hold,np.clip(pmean_hold,1e-6,1-1e-6))),
+        "ensemble_log_loss":float(log_loss(y_hold,np.clip(pmean_hold,1e-6,1-1e-6),labels=[0,1])),
         "take_stats":hold_stats,"baseline":trade_stats(ret_hold),"threshold":float(cfg.threshold),
         "model_table":hold_table,"strategy_gate":"best-model probability AND ensemble-mean probability"}
 
@@ -1097,7 +1097,7 @@ def run_multi(stocks: Dict[str, pd.DataFrame], cfg: Optional[Config] = None,
     for m in MODEL_NAMES:
         p=oof[m][teall]; auc=roc_auc_score(ycv,p) if len(np.unique(ycv))>1 else np.nan; st=trade_stats(rcv[p>=cfg.threshold])
         rows.append({"Model":m,"AUC":auc,"AUC ±SE":auc_se(auc,int(ycv.sum()),int((1-ycv).sum())),
-            "Log-loss":log_loss(ycv,np.clip(p,1e-6,1-1e-6)),"Brier":brier_score_loss(ycv,p),
+            "Log-loss":log_loss(ycv,np.clip(p,1e-6,1-1e-6),labels=[0,1]),"Brier":brier_score_loss(ycv,p),
             "Trades taken":st["n"],"Win rate":st["win_rate"],"Avg net return/trade":st["avg"],"Profit factor":st["profit_factor"]})
     table=pd.DataFrame(rows).set_index("Model"); best=table.sort_values(["AUC","Log-loss"],ascending=[False,True]).index[0]
     pmean_cv=np.mean([oof[m][teall] for m in MODEL_NAMES],axis=0)
