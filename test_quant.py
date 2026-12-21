@@ -76,3 +76,30 @@ if __name__ == "__main__":
     for k, v in list(globals().items()):
         if k.startswith("test_"):
             v(); print("PASS", k)
+
+
+def test_garch_forecast_is_finite_and_positive():
+    rng=np.random.default_rng(91)
+    n=500
+    variance=np.empty(n); returns=np.empty(n)
+    variance[0]=0.0001; returns[0]=np.sqrt(variance[0])*rng.standard_normal()
+    for i in range(1,n):
+        variance[i]=0.000002+0.08*returns[i-1]**2+0.90*variance[i-1]
+        returns[i]=np.sqrt(variance[i])*rng.standard_normal()
+    forecast=Q.fit_garch11(returns,horizon=30)
+    assert forecast["method"] in ("GARCH(1,1)","EWMA fallback")
+    assert np.isfinite(forecast["sigma_path"]).all()
+    assert (forecast["sigma_path"]>0).all()
+    assert len(forecast["sigma_path"])==30
+    assert 0<=forecast["persistence"]<1.1
+
+
+def test_garch_volatility_is_used_by_probability_engine():
+    rng=np.random.default_rng(92)
+    returns=rng.normal(0.0003,0.015,180)
+    cfg=Q.QConfig(window=120,drift_window=60,horizon=20,n_paths=300,t_gate=0)
+    bank=Q.DrawBank(cfg.n_paths,cfg.horizon,cfg.seed)
+    result=Q.analyze(returns[-cfg.window:],cfg,bank)
+    assert result["garch"]["sigma_path"].shape==(cfg.horizon,)
+    assert np.isfinite(result["gbm"]["p_tp"])
+    assert np.isfinite(result["z_req"])

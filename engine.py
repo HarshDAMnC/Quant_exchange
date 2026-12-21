@@ -712,9 +712,12 @@ def run_pipeline(daily: pd.DataFrame, intraday: Optional[Dict[str, pd.DataFrame]
     hold_n=max(30,int(np.ceil(len(X_all)*cfg.holdout_fraction)))
     if hold_n>=len(X_all)-80:
         raise ValueError("Not enough labelled observations for both a development period and final holdout.")
-    dev_n=len(X_all)-hold_n
+    # Keep a full holding-period gap so development labels cannot resolve inside holdout bars.
+    dev_n=len(X_all)-hold_n-cfg.horizon
+    if dev_n<80: raise ValueError("Not enough development data after purging the holdout boundary.")
+    hold_start=dev_n+cfg.horizon
     X_dev,y_dev,ret_dev=X_all.iloc[:dev_n],y_all[:dev_n],ret_all[:dev_n]
-    X_hold,y_hold,ret_hold=X_all.iloc[dev_n:],y_all[dev_n:],ret_all[dev_n:]
+    X_hold,y_hold,ret_hold=X_all.iloc[hold_start:],y_all[hold_start:],ret_all[hold_start:]
     Xdv=X_dev.values
     notes.append(f"{len(X_all):,} labelled observations: {len(X_dev):,} development and {len(X_hold):,} final holdout observations ({X_hold.index[0].date()} to {X_hold.index[-1].date()}).")
     notes.append(f"Overlapping labels mean the development period represents roughly {max(1,len(X_dev)//cfg.horizon)} non-overlapping {cfg.horizon}-bar episodes.")
@@ -1058,7 +1061,10 @@ def run_multi(stocks: Dict[str, pd.DataFrame], cfg: Optional[Config] = None,
     if y_all.sum()<40 or (1-y_all).sum()<40: raise ValueError("Too few winners or losers in the pooled sample.")
     unique_dates=np.unique(dates_all); hidx=int(np.floor(len(unique_dates)*(1.0-cfg.holdout_fraction)))
     if hidx<=30 or hidx>=len(unique_dates)-10: raise ValueError("Not enough unique trading dates for development and final holdout.")
-    hstart=unique_dates[hidx]; dev_mask=dates_all<hstart; hold_mask=~dev_mask
+    hstart=unique_dates[hidx]
+    purge_days=pd.Timedelta(days=int((cfg.horizon+1)*1.6))
+    dev_mask=dates_all<(hstart-purge_days)
+    hold_mask=dates_all>=hstart
     didx,hrow=np.where(dev_mask)[0],np.where(hold_mask)[0]
     X_dev,y_dev=X_all[didx],y_all[didx]; ret_dev,dates_dev,stocks_dev=ret_all[didx],dates_all[didx],stocks_all[didx]
     X_hold,y_hold,ret_hold=X_all[hrow],y_all[hrow],ret_all[hrow]
@@ -1156,13 +1162,26 @@ def run_multi(stocks: Dict[str, pd.DataFrame], cfg: Optional[Config] = None,
     return MultiResult(cfg,names,len(y_all),table,best,live_df,signals,stock_table,trades,base,null,
                        imp,gi,nn_loss,notes,tests,holdout_summary)
 
-def capacity_filter(trades: pd.DataFrame, max_positions: int = 5) -> pd.DataFrame:
-    """Keep trades in date order, skipping concurrent positions. bars_held already counts from signal date to exit bar."""
+def capacity_filter(trades: pd.DataFrame, max_positions: int = 5,
+                    trading_dates: Optional[np.ndarray] = None) -> pd.DataFrame:
+    """Filter overlapping trades, using an exchange-session calendar when supplied.
+
+    bars_held counts from the signal date through the exit trading bar. Weekday
+    arithmetic is a fallback only; it cannot represent exchange holidays.
+    """
     if trades.empty:
         return trades
     t = trades.sort_values(["date", "p_win"], ascending=[True, False]).reset_index(drop=True)
     d0 = t["date"].values.astype("datetime64[D]")
-    exits = np.busday_offset(d0, t["bars_held"].values.astype(int), roll="forward")
+    if trading_dates is not None and len(trading_dates):
+        calendar=np.unique(np.asarray(trading_dates,dtype="datetime64[D]"))
+        indices=np.searchsorted(calendar,d0,side="left")
+        exit_indices=indices+t["bars_held"].values.astype(int)
+        exits=np.full(len(t),np.datetime64("2262-04-11"),dtype="datetime64[D]")
+        valid_exit=exit_indices<len(calendar)
+        exits[valid_exit]=calendar[exit_indices[valid_exit]]
+    else:
+        exits=np.busday_offset(d0,t["bars_held"].values.astype(int),roll="forward")
     keep, open_pos = [], []                      # open_pos: (exit_date, stock)
     for i in range(len(t)):
         open_pos = [(x, s_) for x, s_ in open_pos if x > d0[i]]

@@ -109,10 +109,12 @@ def test_monte_carlo_matches_analytic_growth():
 def test_capacity_filter_limits_overlap():
     d = pd.bdate_range("2026-01-05", periods=10)
     tr = pd.DataFrame({"date": d.repeat(2), "stock": ["A", "B"] * 10, "p_win": 0.6, "ret": 0.01, "bars_held": 5})
-    out = e.capacity_filter(tr, max_positions=1)
-    ends = np.busday_offset(out["date"].values.astype("datetime64[D]"), out["bars_held"].values + 1)
+    calendar = np.array(d.strftime("%Y-%m-%d"), dtype="datetime64[D]")
+    out = e.capacity_filter(tr, max_positions=1, trading_dates=calendar)
     starts = out["date"].values.astype("datetime64[D]")
-    assert all(starts[i + 1] >= ends[i] for i in range(len(out) - 1))
+    idx = np.searchsorted(calendar, starts)
+    ends = calendar[np.minimum(idx + out["bars_held"].values, len(calendar)-1)]
+    assert all(starts[i + 1] >= ends[i] for i in range(len(out)-1))
 
 
 def test_pooled_model_negative_control_finds_no_edge():
