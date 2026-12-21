@@ -746,7 +746,7 @@ def run_pipeline(daily: pd.DataFrame, intraday: Optional[Dict[str, pd.DataFrame]
         p=oof[m][test_idx]; auc=roc_auc_score(y_cv,p) if len(np.unique(y_cv))>1 else np.nan
         st=trade_stats(r_cv[p>=cfg.threshold])
         rows.append({"Model":m,"AUC":auc,"AUC ±SE":auc_se(auc,int(y_cv.sum()),int((1-y_cv).sum())),
-                     "Log-loss":log_loss(y_cv,np.clip(p,1e-6,1-1e-6)),"Brier":brier_score_loss(y_cv,p),
+                     "Log-loss":log_loss(y_cv,np.clip(p,1e-6,1-1e-6),labels=[0,1]),"Brier":brier_score_loss(y_cv,p),
                      "Trades taken":st["n"],"Win rate":st["win_rate"],"Avg net return/trade":st["avg"],
                      "Profit factor":st["profit_factor"]})
     table=pd.DataFrame(rows).set_index("Model")
@@ -762,7 +762,7 @@ def run_pipeline(daily: pd.DataFrame, intraday: Optional[Dict[str, pd.DataFrame]
         p,_,_=temporal_calibrated_predict(lambda m=m:make_model(m,cfg),Xdv,y_dev,X_hold.values,
                                            calibration_fraction=cfg.calibration_fraction)
         hp[m]=p; auc=roc_auc_score(y_hold,p) if len(np.unique(y_hold))>1 else np.nan
-        hrows.append({"Model":m,"AUC":auc,"Log-loss":log_loss(y_hold,np.clip(p,1e-6,1-1e-6)),
+        hrows.append({"Model":m,"AUC":auc,"Log-loss":log_loss(y_hold,np.clip(p,1e-6,1-1e-6),labels=[0,1]),
                       "Brier":brier_score_loss(y_hold,p)})
     hold_table=pd.DataFrame(hrows).set_index("Model")
     pmean_hold=np.mean(list(hp.values()),axis=0)
@@ -1110,7 +1110,7 @@ def run_multi(stocks: Dict[str, pd.DataFrame], cfg: Optional[Config] = None,
         p,_,_=temporal_calibrated_predict(lambda m=m:make_model(m,cfg),X_dev,y_dev,X_hold,
                                            calibration_fraction=cfg.calibration_fraction)
         hp[m]=p; auc=roc_auc_score(y_hold,p) if len(np.unique(y_hold))>1 else np.nan
-        hrows.append({"Model":m,"AUC":auc,"Log-loss":log_loss(y_hold,np.clip(p,1e-6,1-1e-6)),
+        hrows.append({"Model":m,"AUC":auc,"Log-loss":log_loss(y_hold,np.clip(p,1e-6,1-1e-6),labels=[0,1]),
                       "Brier":brier_score_loss(y_hold,p)})
     hold_table=pd.DataFrame(hrows).set_index("Model"); pmean_h=np.mean(list(hp.values()),axis=0)
     take_h=(hp[best]>=cfg.threshold)&(pmean_h>=cfg.threshold)
@@ -1118,7 +1118,7 @@ def run_multi(stocks: Dict[str, pd.DataFrame], cfg: Optional[Config] = None,
         "end":pd.Timestamp(dates_all[hrow].max()).date().isoformat(),"samples":int(len(hrow)),
         "best_model":best,"best_auc":float(hold_table.loc[best,"AUC"]),
         "ensemble_brier":float(brier_score_loss(y_hold,pmean_h)),
-        "ensemble_log_loss":float(log_loss(y_hold,np.clip(pmean_h,1e-6,1-1e-6))),
+        "ensemble_log_loss":float(log_loss(y_hold,np.clip(pmean_h,1e-6,1-1e-6),labels=[0,1])),
         "take_stats":trade_stats(ret_hold[take_h]),"baseline":trade_stats(ret_hold),
         "threshold":float(cfg.threshold),"model_table":hold_table,
         "strategy_gate":"best-model probability AND ensemble-mean probability"}
