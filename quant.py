@@ -24,6 +24,7 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 from scipy import stats
+from scipy.optimize import minimize
 
 import engine as E
 
@@ -49,6 +50,51 @@ def return_stats(lr) -> dict:
                 skew=float(stats.skew(lr)), excess_kurtosis=float(stats.kurtosis(lr)),
                 jb_stat=float(jb.statistic), jb_p=float(jb.pvalue), drift_t=float(t),
                 drift_p=float(2 * (1 - N.cdf(abs(t)))))
+
+
+
+
+def fit_garch11(r, horizon: int = 30) -> dict:
+    """Fit Gaussian GARCH(1,1) by constrained quasi-MLE and forecast daily variance.
+
+    A documented EWMA fallback is used if the optimizer cannot produce a stable fit.
+    """
+    x=np.asarray(r,dtype=float); x=x[np.isfinite(x)]
+    if len(x)<40: raise ValueError("GARCH(1,1) needs at least 40 finite daily returns.")
+    if horizon<1: raise ValueError("horizon must be positive")
+    sample_var=max(float(np.var(x,ddof=1)),1e-10); sample_mean=float(np.mean(x)); sd=float(np.sqrt(sample_var))
+    def variance_path(params):
+        mu,omega,alpha,beta=params; resid=x-mu; h=np.empty(len(x)); h[0]=sample_var
+        for i in range(1,len(x)): h[i]=omega+alpha*resid[i-1]**2+beta*h[i-1]
+        return resid,h
+    def objective(params):
+        mu,omega,alpha,beta=params
+        if omega<=0 or alpha<0 or beta<0 or alpha+beta>=0.999: return 1e50
+        resid,h=variance_path(params)
+        if not np.isfinite(h).all() or np.any(h<=0): return 1e50
+        return float(0.5*np.sum(np.log(h)+resid**2/h))
+    initial=np.array([sample_mean,sample_var*0.05,0.05,0.90])
+    result=minimize(objective,initial,method="SLSQP",
+        bounds=[(sample_mean-3*sd,sample_mean+3*sd),(sample_var*1e-8,sample_var*5.0),(1e-6,0.40),(1e-6,0.998)],
+        constraints=[{"type":"ineq","fun":lambda p:0.998-p[2]-p[3]}],
+        options={"maxiter":500,"ftol":1e-9})
+    fitted=bool(result.success and np.isfinite(result.fun) and np.isfinite(result.x).all()
+        and result.x[1]>0 and result.x[2]>=0 and result.x[3]>=0 and result.x[2]+result.x[3]<0.999)
+    if fitted:
+        mu,omega,alpha,beta=map(float,result.x); resid,h=variance_path(result.x)
+        forecast=np.empty(horizon); forecast[0]=omega+alpha*resid[-1]**2+beta*h[-1]
+        for j in range(1,horizon): forecast[j]=omega+(alpha+beta)*forecast[j-1]
+        method="GARCH(1,1)"
+    else:
+        lam=0.94; current=sample_var
+        for value in x: current=lam*current+(1-lam)*(value-sample_mean)**2
+        forecast=np.full(horizon,max(current,1e-10)); mu,omega,alpha,beta=sample_mean,np.nan,1-lam,lam
+        method="EWMA fallback"
+    forecast=np.maximum(forecast,1e-10); sigma_path=np.sqrt(forecast)
+    return {"method":method,"fitted":fitted,"mu":float(mu),"omega":float(omega) if np.isfinite(omega) else np.nan,
+        "alpha":float(alpha),"beta":float(beta),"persistence":float(alpha+beta),
+        "sigma_path":sigma_path,"variance_path":forecast,"avg_sigma":float(np.sqrt(forecast.mean())),
+        "last_sigma":float(sigma_path[0])}
 
 
 def z_to_price(S0: float, K: float, T: float, m: float, s: float) -> float:
@@ -96,8 +142,13 @@ def _to_logpaths(inc: np.ndarray) -> np.ndarray:
     return np.concatenate([np.zeros((inc.shape[0], 1)), np.cumsum(inc, axis=1)], axis=1)
 
 
-def gbm_logpaths(m: float, s: float, bank: DrawBank) -> np.ndarray:
-    return _to_logpaths(m + s * bank.Z)
+def gbm_logpaths(m: float, s, bank: DrawBank) -> np.ndarray:
+    sigma=np.asarray(s,dtype=float)
+    if sigma.ndim==0: increments=m+float(sigma)*bank.Z
+    else:
+        if sigma.shape!=(bank.T,): raise ValueError(f"sigma path must have shape ({bank.T},)")
+        increments=m+bank.Z*sigma.reshape(1,-1)
+    return _to_logpaths(increments)
 
 
 def trade_from_paths(X: np.ndarray, s: float, bank: DrawBank, tp: float, sl: float, cost: float,
@@ -109,9 +160,14 @@ def trade_from_paths(X: np.ndarray, s: float, bank: DrawBank, tp: float, sl: flo
     dn = -np.log(1 - sl) if long else -np.log(1 - tp)
     x0, x1 = X[:, :-1], X[:, 1:]
     n, T = x0.shape
-    if bridge and s > 0:
-        p_up = np.where((x0 < up) & (x1 < up), np.exp(-2 * (up - x0) * (up - x1) / s ** 2), 0.0)
-        p_dn = np.where((x0 > -dn) & (x1 > -dn), np.exp(-2 * (x0 + dn) * (x1 + dn) / s ** 2), 0.0)
+    sigma=np.asarray(s,dtype=float)
+    if sigma.ndim==0: variance=float(sigma)**2
+    else:
+        if sigma.shape!=(T,): raise ValueError(f"sigma path must have shape ({T},)")
+        variance=sigma.reshape(1,-1)**2
+    if bridge and np.all(np.asarray(variance)>0):
+        p_up=np.where((x0<up)&(x1<up),np.exp(-2*(up-x0)*(up-x1)/variance),0.0)
+        p_dn=np.where((x0>-dn)&(x1>-dn),np.exp(-2*(x0+dn)*(x1+dn)/variance),0.0)
         hit_up = (x1 >= up) | (bank.U1 < p_up)
         hit_dn = (x1 <= -dn) | (bank.U2 < p_dn)
     else:
@@ -294,23 +350,28 @@ def analyze(r, cfg: QConfig, bank: DrawBank) -> dict:
     s = rs["s"]
     rd = r[-cfg.drift_window:]
     m_hat = float(rd.mean())
-    rs["drift_t"] = m_hat / (s / np.sqrt(len(rd)))          # t-stat of the drift actually used
+    drift_sd=float(np.std(rd,ddof=1)) if len(rd)>1 else s
+    rs["drift_t"]=m_hat/max(drift_sd/np.sqrt(len(rd)),1e-12)  # use the drift-window standard error
     rs["m_drift"] = m_hat
     significant = abs(rs["drift_t"]) >= cfg.t_gate
     m_used = cfg.drift_shrink * m_hat if significant else 0.0
     rs["drift_significant"] = bool(significant)
-    gbm = trade_from_paths(gbm_logpaths(m_used, s, bank), s, bank, cfg.tp, cfg.sl, cfg.cost, cfg.direction)
+    garch=fit_garch11(r,cfg.horizon)
+    sigma_path=garch["sigma_path"]
+    gbm=trade_from_paths(gbm_logpaths(m_used,sigma_path,bank),sigma_path,bank,cfg.tp,cfg.sl,cfg.cost,cfg.direction)
     mk = fit_markov(r, cfg.markov_k)
     mkv = trade_from_paths(markov_logpaths(mk, mk.last_state, bank, m_used), s, bank, cfg.tp, cfg.sl, cfg.cost, cfg.direction)
     # neutral benchmark = same engines, same random numbers, ZERO drift.  An engine only gets credit for the
     # EXCESS expected return that its drift view adds (convexity / cost / barrier asymmetry are not an edge).
-    gbm0 = trade_from_paths(gbm_logpaths(0.0, s, bank), s, bank, cfg.tp, cfg.sl, cfg.cost, cfg.direction)
+    gbm0=trade_from_paths(gbm_logpaths(0.0,sigma_path,bank),sigma_path,bank,cfg.tp,cfg.sl,cfg.cost,cfg.direction)
     mkv0 = trade_from_paths(markov_logpaths(mk, mk.last_state, bank, 0.0), s, bank, cfg.tp, cfg.sl, cfg.cost, cfg.direction)
     tgt = np.log(1 + cfg.tp) if cfg.direction == "long" else -np.log(1 - cfg.tp)
-    z_req = (tgt - m_used * cfg.horizon) / (s * np.sqrt(cfg.horizon)) if cfg.direction == "long" else \
-        (-np.log(1 - cfg.tp) + m_used * cfg.horizon) / (s * np.sqrt(cfg.horizon))
-    return dict(stats=rs, m_used=m_used, s=s, gbm=gbm, markov=mkv, gbm0=gbm0, markov0=mkv0, model=mk, z_req=float(z_req),
-                excess_ln=gbm["ev"] - gbm0["ev"], excess_mk=mkv["ev"] - mkv0["ev"])
+    s_forecast=garch["avg_sigma"]
+    z_req=(tgt-m_used*cfg.horizon)/(s_forecast*np.sqrt(cfg.horizon)) if cfg.direction=="long" else \
+        (-np.log(1-cfg.tp)+m_used*cfg.horizon)/(s_forecast*np.sqrt(cfg.horizon))
+    return dict(stats=rs,m_used=m_used,s=s,s_garch=s_forecast,garch=garch,gbm=gbm,markov=mkv,gbm0=gbm0,
+                markov0=mkv0,model=mk,z_req=float(z_req),excess_ln=gbm["ev"]-gbm0["ev"],
+                excess_mk=mkv["ev"]-mkv0["ev"])
 
 
 def engine_values(x, cfg: QConfig) -> Dict[str, float]:

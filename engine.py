@@ -25,6 +25,7 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 import inference as I
+from validation import temporal_calibrated_predict
 from sklearn.ensemble import (ExtraTreesClassifier, GradientBoostingClassifier,
                               RandomForestClassifier)
 from sklearn.linear_model import LogisticRegression
@@ -53,6 +54,8 @@ class Config:
     n_folds: int = 5
     min_train_frac: float = 0.45
     seed: int = 42
+    holdout_fraction: float = 0.20
+    calibration_fraction: float = 0.20
 
 
 # =============================================================================
@@ -684,103 +687,120 @@ class Result:
     notes: List[str]
     null_test: Optional[dict] = None
     tests: Optional[dict] = None
+    holdout_summary: Optional[dict] = None
 
 
 def run_pipeline(daily: pd.DataFrame, intraday: Optional[Dict[str, pd.DataFrame]] = None,
                  cfg: Optional[Config] = None, progress: Optional[Callable[[float, str], None]] = None) -> Result:
-    cfg = cfg or Config()
-    say = progress or (lambda f, m: None)
+    """Fit on a development period, score a chronological holdout, then refit for the live signal."""
+    cfg=cfg or Config(); say=progress or (lambda f,m:None)
     if is_intraday(daily):
         raise ValueError("The main file must be DAILY data. Put 1H / 30m files in the intraday slots.")
-    say(0.02, "Building features (candles, MAs, support/resistance, 1D+1W...)")
-    ds = build_dataset(daily, intraday)
-    lab = triple_barrier(daily, cfg)
-
-    valid = ds.X.notna().all(axis=1)
+    say(0.02,"Building causal features (candles, indicators, support/resistance, 1D+1W...)")
+    ds=build_dataset(daily,intraday); lab=triple_barrier(daily,cfg)
+    valid=ds.X.notna().all(axis=1)
     if not valid.iloc[-1]:
-        bad = ds.X.columns[ds.X.iloc[-1].isna()].tolist()
+        bad=ds.X.columns[ds.X.iloc[-1].isna()].tolist()
         raise ValueError(f"Latest bar has missing features {bad[:5]} - need more history.")
-    train_mask = valid & lab.y.notna()
-    Xl, yl, rl = ds.X[train_mask], lab.y[train_mask].values.astype(int), lab.ret[train_mask].values
-    notes = list(ds.notes)
-    if len(Xl) < 80:
-        raise ValueError(f"Only {len(Xl)} labelled samples after warm-up/horizon - need ~100+. "
-                         "Upload a longer history or reduce the horizon.")
-    if yl.sum() < 10 or (1 - yl).sum() < 10:
-        raise ValueError("Fewer than 10 samples in one class - cannot train a meaningful model.")
-    notes.append(f"{len(Xl)} labelled samples x {Xl.shape[1]} features (consecutive days overlap, so the "
-                 f"number of truly independent trades is closer to {max(1, len(Xl) // cfg.horizon)}).")
+    mask=valid & lab.y.notna()
+    X_all,y_all,ret_all=ds.X[mask],lab.y[mask].values.astype(int),lab.ret[mask].values
+    notes=list(ds.notes)
+    if len(X_all)<120:
+        raise ValueError(f"Only {len(X_all)} labelled samples after warm-up/horizon - need ~120+ for development and holdout.")
+    if y_all.sum()<20 or (1-y_all).sum()<20:
+        raise ValueError("Fewer than 20 samples in one class - calibration and validation would be unreliable.")
+    hold_n=max(30,int(np.ceil(len(X_all)*cfg.holdout_fraction)))
+    if hold_n>=len(X_all)-80:
+        raise ValueError("Not enough labelled observations for both a development period and final holdout.")
+    dev_n=len(X_all)-hold_n
+    X_dev,y_dev,ret_dev=X_all.iloc[:dev_n],y_all[:dev_n],ret_all[:dev_n]
+    X_hold,y_hold,ret_hold=X_all.iloc[dev_n:],y_all[dev_n:],ret_all[dev_n:]
+    Xdv=X_dev.values
+    notes.append(f"{len(X_all):,} labelled observations: {len(X_dev):,} development and {len(X_hold):,} final holdout observations ({X_hold.index[0].date()} to {X_hold.index[-1].date()}).")
+    notes.append(f"Overlapping labels mean the development period represents roughly {max(1,len(X_dev)//cfg.horizon)} non-overlapping {cfg.horizon}-bar episodes.")
 
-    # ---------------- walk-forward (out-of-fold) -----------------------------
-    splits = list(walk_forward_splits(len(Xl), cfg.n_folds, cfg.min_train_frac, purge=cfg.horizon + 1))
-    if not splits:
-        raise ValueError("Not enough data for walk-forward validation.")
-    oof = {m: np.full(len(Xl), np.nan) for m in MODEL_NAMES}
-    nn_fold_loss: List[np.ndarray] = []
-    total = len(splits) * len(MODEL_NAMES) + len(MODEL_NAMES)
-    done = 0
-    Xv = Xl.values
-    for f, (tr, te) in enumerate(splits, 1):
+    splits=list(walk_forward_splits(len(X_dev),cfg.n_folds,cfg.min_train_frac,purge=cfg.horizon+1))
+    if not splits: raise ValueError("Not enough development data for purged walk-forward folds.")
+    oof={m:np.full(len(X_dev),np.nan) for m in MODEL_NAMES}
+    nn_fold_loss=[]; total=len(splits)*len(MODEL_NAMES)+len(MODEL_NAMES); done=0
+    for f,(tr,te) in enumerate(splits,1):
         for m in MODEL_NAMES:
-            say(0.05 + 0.85 * done / total, f"Fold {f}/{len(splits)} - training {m}")
-            mdl = make_model(m, cfg)
-            if len(np.unique(yl[tr])) < 2:
-                oof[m][te] = yl[tr][0]
+            say(0.05+0.62*done/total,f"Fold {f}/{len(splits)} - calibrated {m}")
+            if len(np.unique(y_dev[tr]))<2:
+                oof[m][te]=float(y_dev[tr][0])
             else:
-                mdl.fit(Xv[tr], yl[tr]); oof[m][te] = mdl.predict_proba(Xv[te])[:, 1]
-                if m.startswith("Neural"):
-                    nn_fold_loss.append(mdl.loss_history_)
-            done += 1
+                p,fold_model,_=temporal_calibrated_predict(
+                    lambda m=m:make_model(m,cfg),Xdv[tr],y_dev[tr],Xdv[te],
+                    calibration_fraction=cfg.calibration_fraction)
+                oof[m][te]=p
+                if m.startswith("Neural"): nn_fold_loss.append(fold_model.loss_history_)
+            done+=1
 
-    test_idx = np.concatenate([te for _, te in splits])
-    y_t, r_t = yl[test_idx], rl[test_idx]
-    base = trade_stats(r_t)
-    rows = []
+    test_idx=np.concatenate([te for _,te in splits])
+    y_cv,r_cv=y_dev[test_idx],ret_dev[test_idx]
+    base=trade_stats(r_cv); rows=[]
     for m in MODEL_NAMES:
-        p = oof[m][test_idx]
-        auc = roc_auc_score(y_t, p) if len(np.unique(y_t)) > 1 else np.nan
-        se = auc_se(auc, int(y_t.sum()), int((1 - y_t).sum()))
-        take = p >= cfg.threshold
-        st = trade_stats(r_t[take])
-        rows.append({"Model": m, "AUC": auc, "AUC ±SE": se,
-                     "Log-loss": log_loss(y_t, np.clip(p, 1e-6, 1 - 1e-6)), "Brier": brier_score_loss(y_t, p),
-                     "Trades taken": st["n"], "Win rate": st["win_rate"], "Avg net return/trade": st["avg"],
-                     "Profit factor": st["profit_factor"]})
-    table = pd.DataFrame(rows).set_index("Model")
-    # best = highest out-of-fold AUC (ties -> lower log-loss)
-    best = table.sort_values(["AUC", "Log-loss"], ascending=[False, True]).index[0]
+        p=oof[m][test_idx]; auc=roc_auc_score(y_cv,p) if len(np.unique(y_cv))>1 else np.nan
+        st=trade_stats(r_cv[p>=cfg.threshold])
+        rows.append({"Model":m,"AUC":auc,"AUC ±SE":auc_se(auc,int(y_cv.sum()),int((1-y_cv).sum())),
+                     "Log-loss":log_loss(y_cv,np.clip(p,1e-6,1-1e-6)),"Brier":brier_score_loss(y_cv,p),
+                     "Trades taken":st["n"],"Win rate":st["win_rate"],"Avg net return/trade":st["avg"],
+                     "Profit factor":st["profit_factor"]})
+    table=pd.DataFrame(rows).set_index("Model")
+    best=table.sort_values(["AUC","Log-loss"],ascending=[False,True]).index[0]
+    pmean_cv=np.mean([oof[m][test_idx] for m in MODEL_NAMES],axis=0)
+    take_cv=(oof[best][test_idx]>=cfg.threshold)&(pmean_cv>=cfg.threshold)
+    strategy_stats=trade_stats(r_cv[take_cv])
 
-    # ---------------- final fit on all labelled data ---------------------------
-    x_live = ds.X.iloc[[-1]].values
-    live, tstats, fitted = {}, {}, {}
-    nn_loss = np.array([])
-    for i, m in enumerate(MODEL_NAMES):
-        say(0.05 + 0.85 * (len(splits) * len(MODEL_NAMES) + i) / total, f"Final fit - {m}")
-        mdl = make_model(m, cfg).fit(Xv, yl)
-        fitted[m] = mdl
-        live[m] = float(mdl.predict_proba(x_live)[0, 1])
-        ptr = mdl.predict_proba(Xv)[:, 1]
-        tstats[m] = {"in_sample_auc": roc_auc_score(yl, ptr), "in_sample_acc": float(((ptr >= 0.5) == yl).mean())}
-        if m.startswith("Neural"):
-            nn_loss = mdl.loss_history_
+    # Final chronological holdout: neither model selection nor calibration sees these rows.
+    hp={}; hrows=[]
+    for m in MODEL_NAMES:
+        say(0.68+0.10*len(hp)/len(MODEL_NAMES),f"Final holdout - {m}")
+        p,_,_=temporal_calibrated_predict(lambda m=m:make_model(m,cfg),Xdv,y_dev,X_hold.values,
+                                           calibration_fraction=cfg.calibration_fraction)
+        hp[m]=p; auc=roc_auc_score(y_hold,p) if len(np.unique(y_hold))>1 else np.nan
+        hrows.append({"Model":m,"AUC":auc,"Log-loss":log_loss(y_hold,np.clip(p,1e-6,1-1e-6)),
+                      "Brier":brier_score_loss(y_hold,p)})
+    hold_table=pd.DataFrame(hrows).set_index("Model")
+    pmean_hold=np.mean(list(hp.values()),axis=0)
+    take_hold=(hp[best]>=cfg.threshold)&(pmean_hold>=cfg.threshold)
+    hold_stats=trade_stats(ret_hold[take_hold])
+    holdout_summary={"start":X_hold.index[0].date().isoformat(),"end":X_hold.index[-1].date().isoformat(),
+        "samples":int(len(X_hold)),"best_model":best,"best_auc":float(hold_table.loc[best,"AUC"]),
+        "ensemble_brier":float(brier_score_loss(y_hold,pmean_hold)),
+        "ensemble_log_loss":float(log_loss(y_hold,np.clip(pmean_hold,1e-6,1-1e-6))),
+        "take_stats":hold_stats,"baseline":trade_stats(ret_hold),"threshold":float(cfg.threshold),
+        "model_table":hold_table,"strategy_gate":"best-model probability AND ensemble-mean probability"}
 
-    imp = pd.concat([pd.Series(fitted[m].feature_importances_, Xl.columns) for m in ("Random Forest", "Gradient Boosting")],
-                    axis=1).mean(axis=1).sort_values(ascending=False)
-    imp = imp / imp.sum()
-    gi = imp.groupby(lambda c: ds.groups.get(c, "Other")).sum().sort_values(ascending=False)
-
-    oof_s = {m: pd.Series(oof[m], index=Xl.index) for m in MODEL_NAMES}
-    null = None
-    if cfg.null_perms > 0:
-        say(0.93, "Significance test: circularly shifting the labels...")
-        ref = best if not best.startswith("Neural") else "Logistic Regression"
-        null = shift_null_test(Xv, yl, splits, ref, cfg, cfg.null_perms)
-    verdict = decide(cfg, live, table, best, base, null)
-    say(0.97, "Hypothesis tests...")
-    tests = I.suite(Xl, yl, rl, Xl.index.values, oof, splits, best, cfg.threshold, cfg.horizon, groups_map=ds.groups, seed=cfg.seed)
-    say(1.0, "Done")
-    return Result(cfg, ds, lab, Xl, yl, rl, oof_s, table, best, live, tstats, nn_loss, nn_fold_loss, imp, gi, verdict, notes, null, tests)
-
+    # Refit on all matured labels only after the independent holdout score has been computed.
+    live={}; tstats={}; fitted={}; nn_loss=np.array([])
+    x_live=ds.X.iloc[[-1]].values
+    for i,m in enumerate(MODEL_NAMES):
+        say(0.80+0.16*i/len(MODEL_NAMES),f"Final live fit - {m}")
+        plive,mdl,_=temporal_calibrated_predict(lambda m=m:make_model(m,cfg),X_all.values,y_all,x_live,
+                                                 calibration_fraction=cfg.calibration_fraction)
+        fitted[m]=mdl; live[m]=float(plive[0])
+        ptr=mdl.predict_proba(X_all.values)[:,1]
+        tstats[m]={"in_sample_auc":roc_auc_score(y_all,ptr),
+                   "in_sample_acc":float(((ptr>=0.5)==y_all).mean())}
+        if m.startswith("Neural"): nn_loss=mdl.loss_history_
+    notes.append("Probabilities use chronological Platt calibration where the calibration tail contains both classes; otherwise raw probabilities are retained.")
+    imp=pd.concat([pd.Series(fitted[m].feature_importances_,X_all.columns)
+                   for m in ("Random Forest","Gradient Boosting")],axis=1).mean(axis=1)
+    imp=(imp/imp.sum()).sort_values(ascending=False)
+    gi=imp.groupby(lambda c:ds.groups.get(c,"Other")).sum().sort_values(ascending=False)
+    oof_series={m:pd.Series(oof[m],index=X_dev.index) for m in MODEL_NAMES}
+    null=None
+    if cfg.null_perms>0:
+        say(0.97,"Significance test: circularly shifting development labels...")
+        ref=best if not best.startswith("Neural") else "Logistic Regression"
+        null=shift_null_test(Xdv,y_dev,splits,ref,cfg,cfg.null_perms)
+    verdict=decide(cfg,live,table,best,base,null,strategy_stats=strategy_stats)
+    tests=I.suite(X_dev,y_dev,ret_dev,X_dev.index.values,oof,splits,best,cfg.threshold,cfg.horizon,
+                  groups_map=ds.groups,seed=cfg.seed)
+    say(1.0,"Done")
+    return Result(cfg,ds,lab,X_dev,y_dev,ret_dev,oof_series,table,best,live,tstats,nn_loss,nn_fold_loss,
+                  imp,gi,verdict,notes,null,tests,holdout_summary)
 
 def shift_null_test(Xv, y, splits, model_name: str, cfg: Config, n_perm: int, groups=None) -> dict:
     """Is the out-of-fold AUC better than chance *given how clustered the labels are*?
@@ -819,13 +839,15 @@ def shift_null_test(Xv, y, splits, model_name: str, cfg: Config, n_perm: int, gr
                 null_sd=float(nulls.std()), p_value=float((1 + (nulls >= real).sum()) / (1 + len(nulls))), n_perm=len(nulls))
 
 
-def decide(cfg: Config, live: dict, table: pd.DataFrame, best: str, base: dict, null: Optional[dict] = None) -> dict:
+def decide(cfg: Config, live: dict, table: pd.DataFrame, best: str, base: dict, null: Optional[dict] = None,
+           strategy_stats: Optional[dict] = None) -> dict:
     p_best = live[best]
     p_mean = float(np.mean(list(live.values())))
     votes = sum(p >= cfg.threshold for p in live.values())
     row = table.loc[best]
-    validated = bool(row["AUC"] >= 0.55 and row["Trades taken"] >= 5 and row["Avg net return/trade"] > base["avg"]
-                     and row["Avg net return/trade"] > 0 and (null is None or null["p_value"] <= 0.10))
+    stats = strategy_stats or {"n": int(row["Trades taken"]), "avg": float(row["Avg net return/trade"])}
+    validated = bool(row["AUC"] >= 0.55 and stats["n"] >= 5 and stats["avg"] > base["avg"]
+                     and stats["avg"] > 0 and (null is None or null["p_value"] <= 0.10))
     fire = p_best >= cfg.threshold and p_mean >= cfg.threshold
     if fire and validated:
         action, conf = "TAKE", "Model passed walk-forward validation"
@@ -834,7 +856,7 @@ def decide(cfg: Config, live: dict, table: pd.DataFrame, best: str, base: dict, 
     else:
         action, conf = "SKIP", "Probability below threshold" if p_best < cfg.threshold else "Ensemble average below threshold"
     return dict(action=action, reason=conf, p_best=p_best, p_mean=p_mean, votes=int(votes), n_models=len(live),
-                validated=validated, baseline=base,
+                validated=validated, baseline=base, strategy_stats=stats,
                 null_p=None if null is None else null['p_value'])
 
 
@@ -1004,143 +1026,143 @@ class MultiResult:
     nn_loss: np.ndarray
     notes: List[str]
     tests: Optional[dict] = None
+    holdout_summary: Optional[dict] = None
 
 
 def run_multi(stocks: Dict[str, pd.DataFrame], cfg: Optional[Config] = None,
               progress: Optional[Callable[[float, str], None]] = None) -> MultiResult:
-    """One model per algorithm, trained on ALL stocks together (features are ratios, so they pool),
-    validated walk-forward by calendar date, then a TAKE/SKIP per stock."""
-    cfg = cfg or Config()
-    say = progress or (lambda f, m: None)
-    notes: List[str] = []
-    built = {}
-    for i, (name, df) in enumerate(stocks.items()):
-        say(0.02 + 0.08 * i / max(len(stocks), 1), f"Features: {name}")
-        if is_intraday(df):
-            raise ValueError(f"{name}: daily data required in multi-stock mode.")
-        built[name] = (build_dataset(df, None, min_flag=0), triple_barrier(df, cfg))
-    common = None
-    for ds, _ in built.values():
-        common = set(ds.X.columns) if common is None else common & set(ds.X.columns)
-    first = next(iter(built.values()))[0]
-    cols = [c for c in first.X.columns if c in common]
-    groups: Dict[str, str] = {}
-    parts, live_rows, last_close = [], {}, {}
-    for name, (ds, lab) in built.items():
-        X = ds.X[cols]
-        valid = X.notna().all(axis=1)
-        m = valid & lab.y.notna()
-        if not valid.iloc[-1] or m.sum() < 40:
-            notes.append(f"{name}: skipped (too little history after warm-up, or latest bar incomplete).")
-            continue
-        P = X[m].copy()
-        P["_stock"], P["_y"], P["_ret"], P["_date"] = name, lab.y[m].values, lab.ret[m].values, P.index
-        P["_held"] = lab.bars_held[m].values
-        parts.append(P); live_rows[name] = X.iloc[[-1]]; last_close[name] = float(ds.daily.close.iloc[-1])
-        groups.update(ds.groups)
-    if not parts:
-        raise ValueError("No stock had enough usable history.")
-    pool = pd.concat(parts).sort_values(["_date", "_stock"], kind="stable").reset_index(drop=True)
-    feat = [c for c in cols if not ("_cp_" in c and pool[c].sum() < 4)]
-    Xv, y = pool[feat].values, pool["_y"].values.astype(int)
-    ret, dates, stk = pool["_ret"].values, pool["_date"].values, pool["_stock"].values
-    held = pool["_held"].values
-    if y.sum() < 20 or (1 - y).sum() < 20:
-        raise ValueError("Too few winners or losers in the pooled sample.")
-    folds = _date_folds(dates, cfg)
-    if not folds:
-        raise ValueError("Not enough history for walk-forward folds.")
-    names = sorted(live_rows)
-    n_ind = len(names) * max(1, int(pool.groupby("_stock").size().median()) // cfg.horizon)
-    notes.append(f"{len(names)} stocks, {len(y):,} labelled samples x {len(feat)} features; roughly {n_ind} independent "
-                 f"{cfg.horizon}-day episodes (still correlated across stocks that move together).")
-    if len(names) < 5:
-        notes.append("Fewer than 5 stocks: pooling helps little. Use 10+ liquid stocks and 3+ years.")
-
-    # ---------------- walk-forward ------------------------------------------------
-    oof = {m: np.full(len(y), np.nan) for m in MODEL_NAMES}
-    total = len(folds) * len(MODEL_NAMES) + len(MODEL_NAMES)
-    done = 0
-    for f, (tr, te) in enumerate(folds, 1):
+    """Pooled multi-stock model with date-aligned holdout, temporal calibration and matched trade gates."""
+    cfg=cfg or Config(); say=progress or (lambda f,m:None); notes=[]
+    built={}
+    for i,(name,df) in enumerate(stocks.items()):
+        say(0.02+0.08*i/max(len(stocks),1),f"Features: {name}")
+        if is_intraday(df): raise ValueError(f"{name}: daily data required in multi-stock mode.")
+        built[name]=(build_dataset(df,None,min_flag=0),triple_barrier(df,cfg))
+    common=None
+    for ds,_ in built.values(): common=set(ds.X.columns) if common is None else common&set(ds.X.columns)
+    first=next(iter(built.values()))[0]; cols=[c for c in first.X.columns if c in common]
+    groups={}; parts=[]; live_rows={}; last_close={}
+    for name,(ds,lab) in built.items():
+        X=ds.X[cols]; valid=X.notna().all(axis=1); mask=valid&lab.y.notna()
+        if not valid.iloc[-1] or mask.sum()<40:
+            notes.append(f"{name}: skipped (too little history after warm-up, or latest bar incomplete)."); continue
+        P=X[mask].copy()
+        P["_stock"],P["_y"],P["_ret"],P["_date"]=name,lab.y[mask].values,lab.ret[mask].values,P.index
+        P["_held"]=lab.bars_held[mask].values
+        parts.append(P); live_rows[name]=X.iloc[[-1]]; last_close[name]=float(ds.daily.close.iloc[-1]); groups.update(ds.groups)
+    if not parts: raise ValueError("No stock had enough usable history.")
+    pool=pd.concat(parts).sort_values(["_date","_stock"],kind="stable").reset_index(drop=True)
+    feat=[c for c in cols if not ("_cp_" in c and pool[c].sum()<4)]
+    X_all=pool[feat].values; y_all=pool["_y"].values.astype(int); ret_all=pool["_ret"].values
+    dates_all=pool["_date"].values; stocks_all=pool["_stock"].values; held_all=pool["_held"].values
+    if y_all.sum()<40 or (1-y_all).sum()<40: raise ValueError("Too few winners or losers in the pooled sample.")
+    unique_dates=np.unique(dates_all); hidx=int(np.floor(len(unique_dates)*(1.0-cfg.holdout_fraction)))
+    if hidx<=30 or hidx>=len(unique_dates)-10: raise ValueError("Not enough unique trading dates for development and final holdout.")
+    hstart=unique_dates[hidx]; dev_mask=dates_all<hstart; hold_mask=~dev_mask
+    didx,hrow=np.where(dev_mask)[0],np.where(hold_mask)[0]
+    X_dev,y_dev=X_all[didx],y_all[didx]; ret_dev,dates_dev,stocks_dev=ret_all[didx],dates_all[didx],stocks_all[didx]
+    X_hold,y_hold,ret_hold=X_all[hrow],y_all[hrow],ret_all[hrow]
+    folds=_date_folds(dates_dev,cfg)
+    if not folds: raise ValueError("Not enough development history for date-based walk-forward folds.")
+    names=sorted(live_rows)
+    nind=len(names)*max(1,int(pool.groupby("_stock").size().median())//cfg.horizon)
+    notes.append(f"{len(names)} stocks, {len(y_all):,} labelled rows, {len(feat)} features; roughly {nind} non-overlapping episodes.")
+    notes.append(f"Final calendar-date holdout: {pd.Timestamp(hstart).date()} onward ({len(hrow):,} pooled rows); model selection uses development dates only.")
+    notes.append("Stocks that move together are not independent observations.")
+    if len(names)<5: notes.append("Fewer than 5 stocks: pooling helps little. Aim for 10+ liquid stocks and 3+ years.")
+    oof={m:np.full(len(y_dev),np.nan) for m in MODEL_NAMES}; total=len(folds)*len(MODEL_NAMES)+len(MODEL_NAMES); done=0
+    for f,(tr,te) in enumerate(folds,1):
         for m in MODEL_NAMES:
-            say(0.12 + 0.75 * done / total, f"Fold {f}/{len(folds)} - {m}")
-            oof[m][te] = make_model(m, cfg).fit(Xv[tr], y[tr]).predict_proba(Xv[te])[:, 1]
-            done += 1
-    te_all = np.concatenate([te for _, te in folds])
-    y_t, r_t = y[te_all], ret[te_all]
-    base = trade_stats(r_t)
-    rows = []
+            say(0.12+0.55*done/total,f"Fold {f}/{len(folds)} - calibrated {m}")
+            if len(np.unique(y_dev[tr]))<2: oof[m][te]=float(y_dev[tr][0])
+            else:
+                p,_,_=temporal_calibrated_predict(lambda m=m:make_model(m,cfg),X_dev[tr],y_dev[tr],X_dev[te],
+                                                   calibration_fraction=cfg.calibration_fraction)
+                oof[m][te]=p
+            done+=1
+    teall=np.concatenate([te for _,te in folds]); ycv,rcv=y_dev[teall],ret_dev[teall]
+    base=trade_stats(rcv); rows=[]
     for m in MODEL_NAMES:
-        p = oof[m][te_all]
-        auc = roc_auc_score(y_t, p)
-        st = trade_stats(r_t[p >= cfg.threshold])
-        rows.append({"Model": m, "AUC": auc, "AUC ±SE": auc_se(auc, int(y_t.sum()), int((1 - y_t).sum())),
-                     "Log-loss": log_loss(y_t, np.clip(p, 1e-6, 1 - 1e-6)), "Brier": brier_score_loss(y_t, p),
-                     "Trades taken": st["n"], "Win rate": st["win_rate"], "Avg net return/trade": st["avg"],
-                     "Profit factor": st["profit_factor"]})
-    table = pd.DataFrame(rows).set_index("Model")
-    best = table.sort_values(["AUC", "Log-loss"], ascending=[False, True]).index[0]
+        p=oof[m][teall]; auc=roc_auc_score(ycv,p) if len(np.unique(ycv))>1 else np.nan; st=trade_stats(rcv[p>=cfg.threshold])
+        rows.append({"Model":m,"AUC":auc,"AUC ±SE":auc_se(auc,int(ycv.sum()),int((1-ycv).sum())),
+            "Log-loss":log_loss(ycv,np.clip(p,1e-6,1-1e-6)),"Brier":brier_score_loss(ycv,p),
+            "Trades taken":st["n"],"Win rate":st["win_rate"],"Avg net return/trade":st["avg"],"Profit factor":st["profit_factor"]})
+    table=pd.DataFrame(rows).set_index("Model"); best=table.sort_values(["AUC","Log-loss"],ascending=[False,True]).index[0]
+    pmean_cv=np.mean([oof[m][teall] for m in MODEL_NAMES],axis=0)
+    take_cv=(oof[best][teall]>=cfg.threshold)&(pmean_cv>=cfg.threshold)
+    strategy_stats=trade_stats(rcv[take_cv])
 
-    # ---------------- final fit + live signals --------------------------------------
-    fitted, nn_loss = {}, np.array([])
-    X_live = pd.concat([live_rows[n][feat] for n in names]).values
-    live = {}
-    for i, m in enumerate(MODEL_NAMES):
-        say(0.12 + 0.75 * (len(folds) * len(MODEL_NAMES) + i) / total, f"Final fit - {m}")
-        mdl = make_model(m, cfg).fit(Xv, y)
-        fitted[m] = mdl; live[m] = mdl.predict_proba(X_live)[:, 1]
-        if m.startswith("Neural"):
-            nn_loss = mdl.loss_history_
-    live_df = pd.DataFrame(live, index=names)
+    hp={}; hrows=[]
+    for m in MODEL_NAMES:
+        say(0.69+0.08*len(hp)/len(MODEL_NAMES),f"Holdout - {m}")
+        p,_,_=temporal_calibrated_predict(lambda m=m:make_model(m,cfg),X_dev,y_dev,X_hold,
+                                           calibration_fraction=cfg.calibration_fraction)
+        hp[m]=p; auc=roc_auc_score(y_hold,p) if len(np.unique(y_hold))>1 else np.nan
+        hrows.append({"Model":m,"AUC":auc,"Log-loss":log_loss(y_hold,np.clip(p,1e-6,1-1e-6)),
+                      "Brier":brier_score_loss(y_hold,p)})
+    hold_table=pd.DataFrame(hrows).set_index("Model"); pmean_h=np.mean(list(hp.values()),axis=0)
+    take_h=(hp[best]>=cfg.threshold)&(pmean_h>=cfg.threshold)
+    holdout_summary={"start":pd.Timestamp(dates_all[hrow].min()).date().isoformat(),
+        "end":pd.Timestamp(dates_all[hrow].max()).date().isoformat(),"samples":int(len(hrow)),
+        "best_model":best,"best_auc":float(hold_table.loc[best,"AUC"]),
+        "ensemble_brier":float(brier_score_loss(y_hold,pmean_h)),
+        "ensemble_log_loss":float(log_loss(y_hold,np.clip(pmean_h,1e-6,1-1e-6))),
+        "take_stats":trade_stats(ret_hold[take_h]),"baseline":trade_stats(ret_hold),
+        "threshold":float(cfg.threshold),"model_table":hold_table,
+        "strategy_gate":"best-model probability AND ensemble-mean probability"}
 
-    null = None
-    if cfg.null_perms > 0:
-        say(0.9, "Significance test (labels rolled within each stock)...")
-        ref = best if not best.startswith("Neural") else "Logistic Regression"
-        null = shift_null_test(Xv, y, folds, ref, cfg, cfg.null_perms, groups=stk)
+    names=sorted(live_rows); X_live=pd.concat([live_rows[n][feat] for n in names]).values
+    live={}; fitted={}; nn_loss=np.array([])
+    for i,m in enumerate(MODEL_NAMES):
+        say(0.80+0.16*i/len(MODEL_NAMES),f"Final live fit - {m}")
+        p,mdl,_=temporal_calibrated_predict(lambda m=m:make_model(m,cfg),X_all,y_all,X_live,
+                                             calibration_fraction=cfg.calibration_fraction)
+        fitted[m]=mdl; live[m]=p
+        if m.startswith("Neural"): nn_loss=mdl.loss_history_
+    live_df=pd.DataFrame(live,index=names)
 
-    sig_rows = []
+    null=None
+    if cfg.null_perms>0:
+        say(0.92,"Significance test (labels shifted within each stock)...")
+        ref=best if not best.startswith("Neural") else "Logistic Regression"
+        null=shift_null_test(X_dev,y_dev,folds,ref,cfg,cfg.null_perms,groups=stocks_dev)
+    sig_rows=[]
     for n in names:
-        v = decide(cfg, live_df.loc[n].to_dict(), table, best, base, null)
-        sig_rows.append({"Stock": n, "Last close": last_close[n], "Signal": v["action"], f"P(win) {best.split(' (')[0]}": v["p_best"],
-                         "Ensemble mean": v["p_mean"], "Models >= thr": f"{v['votes']}/{v['n_models']}"})
-    signals = pd.DataFrame(sig_rows).set_index("Stock")
-
-    p_best = oof[best]
-    srows = []
+        v=decide(cfg,live_df.loc[n].to_dict(),table,best,base,null,strategy_stats=strategy_stats)
+        sig_rows.append({"Stock":n,"Last close":last_close[n],"Signal":v["action"],
+            f"P(win) {best.split(' (')[0]}":v["p_best"],"Ensemble mean":v["p_mean"],
+            "Models >= thr":f"{v['votes']}/{v['n_models']}"})
+    signals=pd.DataFrame(sig_rows).set_index("Stock")
+    pbest=oof[best]; pmean=np.mean([oof[m] for m in MODEL_NAMES],axis=0)
+    stock_rows=[]
     for n in names:
-        mk = np.isin(np.arange(len(y)), te_all) & (stk == n)
-        if mk.sum() < 10:
-            continue
-        tk = mk & (p_best >= cfg.threshold)
-        st = trade_stats(ret[tk])
-        srows.append({"Stock": n, "OOF samples": int(mk.sum()),
-                      "AUC": roc_auc_score(y[mk], p_best[mk]) if len(np.unique(y[mk])) > 1 else np.nan,
-                      "Trades taken": st["n"], "Win rate": st["win_rate"], "Avg net return/trade": st["avg"]})
-    stock_table = pd.DataFrame(srows).set_index("Stock") if srows else pd.DataFrame()
-
-    tk = np.isin(np.arange(len(y)), te_all) & (p_best >= cfg.threshold)
-    trades = pd.DataFrame({"date": dates[tk], "stock": stk[tk], "p_win": p_best[tk], "ret": ret[tk], "bars_held": held[tk]}).sort_values("date").reset_index(drop=True)
-
-    imp = pd.concat([pd.Series(fitted[m].feature_importances_, feat) for m in ("Random Forest", "Gradient Boosting")], axis=1).mean(axis=1)
-    imp = (imp / imp.sum()).sort_values(ascending=False)
-    gi = imp.groupby(lambda c: groups.get(c, "Other")).sum().sort_values(ascending=False)
-    say(0.97, "Hypothesis tests...")
-    tests = I.suite(pd.DataFrame(Xv, columns=feat), y, ret, dates, oof, folds, best, cfg.threshold, cfg.horizon,
-                    groups=stk, groups_map=groups, seed=cfg.seed)
-    say(1.0, "Done")
-    return MultiResult(cfg, names, len(y), table, best, live_df, signals, stock_table, trades, base, null, imp, gi, nn_loss, notes, tests)
-
+        msk=np.isin(np.arange(len(y_dev)),teall)&(stocks_dev==n)
+        if msk.sum()<10: continue
+        tk=msk&(pbest>=cfg.threshold)&(pmean>=cfg.threshold); st=trade_stats(ret_dev[tk])
+        stock_rows.append({"Stock":n,"OOF samples":int(msk.sum()),
+            "AUC":roc_auc_score(y_dev[msk],pbest[msk]) if len(np.unique(y_dev[msk]))>1 else np.nan,
+            "Trades taken":st["n"],"Win rate":st["win_rate"],"Avg net return/trade":st["avg"]})
+    stock_table=pd.DataFrame(stock_rows).set_index("Stock") if stock_rows else pd.DataFrame()
+    take_mask=np.isin(np.arange(len(y_dev)),teall)&(pbest>=cfg.threshold)&(pmean>=cfg.threshold)
+    trades=pd.DataFrame({"date":dates_dev[take_mask],"stock":stocks_dev[take_mask],
+        "p_win":pbest[take_mask],"p_mean":pmean[take_mask],"ret":ret_dev[take_mask],
+        "bars_held":held_all[didx][take_mask]}).sort_values("date").reset_index(drop=True)
+    imp=pd.concat([pd.Series(fitted[m].feature_importances_,feat) for m in ("Random Forest","Gradient Boosting")],axis=1).mean(axis=1)
+    imp=(imp/imp.sum()).sort_values(ascending=False); gi=imp.groupby(lambda c:groups.get(c,"Other")).sum().sort_values(ascending=False)
+    say(0.97,"Hypothesis tests...")
+    tests=I.suite(pd.DataFrame(X_dev,columns=feat),y_dev,ret_dev,dates_dev,oof,folds,best,cfg.threshold,
+                  cfg.horizon,groups=stocks_dev,groups_map=groups,seed=cfg.seed)
+    say(1.0,"Done")
+    return MultiResult(cfg,names,len(y_all),table,best,live_df,signals,stock_table,trades,base,null,
+                       imp,gi,nn_loss,notes,tests,holdout_summary)
 
 def capacity_filter(trades: pd.DataFrame, max_positions: int = 5) -> pd.DataFrame:
-    """Keep trades in date order, skipping a new one while `max_positions` are still open (and one
-    position per stock).  Without this, pooled out-of-fold trades overlap massively and imply leverage.
-    Exit date = entry bar + bars_held (+1 for the next-open entry), in business days."""
+    """Keep trades in date order, skipping concurrent positions. bars_held already counts from signal date to exit bar."""
     if trades.empty:
         return trades
     t = trades.sort_values(["date", "p_win"], ascending=[True, False]).reset_index(drop=True)
     d0 = t["date"].values.astype("datetime64[D]")
-    exits = np.busday_offset(d0, (t["bars_held"].values + 1).astype(int), roll="forward")
+    exits = np.busday_offset(d0, t["bars_held"].values.astype(int), roll="forward")
     keep, open_pos = [], []                      # open_pos: (exit_date, stock)
     for i in range(len(t)):
         open_pos = [(x, s_) for x, s_ in open_pos if x > d0[i]]

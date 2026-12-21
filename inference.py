@@ -121,7 +121,9 @@ def model_tests(y, ret, dates, oof: Dict[str, np.ndarray], folds, best: str, thr
                      "p: best model beats this one": vo["p"]})
     dm = pd.DataFrame(rows).set_index("Model")
     auc_ci = {m: auc_block_jackknife(yt, oof[m][te], dt, L)["ci"] for m in oof}
-    edge = edge_test(dt, rt, oof[best][te] >= threshold, L)
+    ensemble_probability = np.mean([oof[m][te] for m in oof], axis=0)
+    take = (oof[best][te] >= threshold) & (ensemble_probability >= threshold)
+    edge = edge_test(dt, rt, take, L)
     edge["block_len"] = L
     return dict(dm=dm, auc_ci=auc_ci, edge=edge, n_dates=len(u), n_blocks=len(u) // L)
 
