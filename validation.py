@@ -34,7 +34,7 @@ def temporal_calibrated_predict(model_factory, X_train, y_train, X_eval,
     ncal=max(int(min_calibration),int(np.ceil(len(y)*calibration_fraction)))
     split=len(y)-ncal
     calibrator=None
-    if split>=min_initial_train and len(y)-split>=min_calibration:
+    if split>=min_initial_train and len(y)-split>=min_calibration and len(np.unique(y[:split]))==2:
         early=model_factory()
         early.fit(X[:split],y[:split])
         pcal=_positive_probability(early,X[split:])
