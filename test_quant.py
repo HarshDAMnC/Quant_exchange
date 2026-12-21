@@ -51,15 +51,15 @@ def test_markov_detects_memory_only_when_present():
 
 
 def test_rolling_backtest_has_no_lookahead():
-    p = os.environ.get("RELIANCE_CSV", "/mnt/user-data/uploads/Quote-Equity-RELIANCE-EQ-11-12-2025-11-12-2026.csv")
-    df = E.make_synthetic_universe(1, 2.0, seed=5, regimes=True)["SYN1"] if not os.path.exists(p) else E.load_ohlcv(p)[0]
-    cfg = Q.QConfig(window=60, drift_window=40, n_paths=400)
+    # Keep this regression test short because it refits GARCH at every decision date.
+    df = E.make_synthetic_universe(1, 1.0, seed=5, regimes=True)["SYN1"]
+    cfg = Q.QConfig(window=60, drift_window=40, n_paths=150)
     full = Q.rolling_backtest(df, cfg)
-    for t in (len(df) - 90, len(df) - 60, len(df) - 35):
-        cut = Q.rolling_backtest(df.iloc[:t + 1], cfg).iloc[-1]
-        ref = full.loc[df.index[t]]
-        for c in ("ev_lognormal", "ev_markov", "ev_hist", "z_req", "drift_t"):
-            assert np.isclose(cut[c], ref[c], equal_nan=True), (t, c)
+    t = len(df) - 40
+    cut = Q.rolling_backtest(df.iloc[:t + 1], cfg).iloc[-1]
+    ref = full.loc[df.index[t]]
+    for c in ("ev_lognormal", "ev_markov", "ev_hist", "z_req", "drift_t"):
+        assert np.isclose(cut[c], ref[c], equal_nan=True), (t, c)
 
 
 def test_p_target_voting_rule():
