@@ -77,7 +77,8 @@ if run:
         if not bts:
             st.error("No stock had enough history."); st.stop()
         ev = Q.evaluate(bts, cfg, n_perm=100)
-        trades = E.capacity_filter(Q.to_trades(ev), max_pos) if len(ev["trades"]) else pd.DataFrame()
+        calendar = np.unique(np.concatenate([df.index.values for df in stocks.values() if df.index.size]))
+        trades = E.capacity_filter(Q.to_trades(ev), max_pos, trading_dates=calendar) if len(ev["trades"]) else pd.DataFrame()
         mc = E.monte_carlo(trades.ret.values, alloc=alloc, n_sims=5000, block=3) if len(trades) >= 8 else None
         st.session_state["q"] = dict(stocks={k_: stocks[k_] for k_ in bts}, bts=bts, ev=ev, cfg=cfg, bank=bank, mc=mc,
                                      trades=trades, rf=rf, max_pos=max_pos, alloc=alloc)
@@ -130,10 +131,10 @@ with tabs[0]:
 # ------------------------------------------------------------------ distribution
 with tabs[1]:
     a, b_, c, d_ = st.columns(4)
-    a.metric("Annual volatility", f"{rs['sigma_ann']:.1%}")
+    a.metric("Historical annual volatility", f"{rs['sigma_ann']:.1%}")
     b_.metric("Annual drift (arith.)", f"{(rs['m'] * 252 + rs['sigma_ann'] ** 2 / 2):+.1%}")
-    c.metric("Drift t-stat (window)", f"{(rs['m'] / (rs['s'] / np.sqrt(len(r_win)))):+.2f}")
-    d_.metric("Std. error of annual drift", f"±{rs['se_mu_ann']:.0%}")
+    c.metric("Drift t-stat (drift window)", f"{rs['drift_t']:+.2f}")
+    d_.metric("GARCH forecast daily vol", f"{an['s_garch']:.2%}", f"{an['garch']['method']}")
     st.write(f"**Reading it.** Skew {rs['skew']:+.2f}, excess kurtosis {rs['excess_kurtosis']:+.2f}, Jarque-Bera p = {rs['jb_p']:.3f} "
              f"({'returns look non-normal (fat tails): a lognormal model understates extreme moves' if rs['jb_p'] < 0.05 else 'no strong evidence against normality in this window'}). "
              f"With the standard error above, a 'drift' of a few % per year is indistinguishable from zero - that is why the strategy only uses drift when |t| passes the gate.")
@@ -286,8 +287,7 @@ with tabs[5]:
 # ------------------------------------------------------------------ read this
 with tabs[6]:
     st.markdown(f"""
-**What the strategy does each day.** (1) Estimate volatility from the last {cfg.window} days and the drift from the last {cfg.drift_window} days; use the drift only if
-its t-statistic passes {cfg.t_gate:.1f}, otherwise assume zero. (2) Simulate {cfg.n_paths:,} {cfg.horizon}-day paths with a lognormal model and with a Markov-chain bootstrap, count
+**What the strategy does each day.** (1) Fit GARCH(1,1) to the last {cfg.window} daily log returns to forecast a time-varying volatility path, with an EWMA fallback if fitting fails. Estimate drift from the last {cfg.drift_window} days and use it only if its conventional t-statistic passes {cfg.t_gate:.1f}, otherwise assume zero. (2) Simulate {cfg.n_paths:,} {cfg.horizon}-day paths with a GARCH-volatility lognormal model and with a Markov-chain bootstrap, count
 target / stop / time-out outcomes (with a Brownian-bridge correction so intraday crossings count). (3) Compare each engine's expected return with its own zero-drift benchmark.
 (4) Optionally add the realised return of recent comparable trades. (5) TAKE if enough engines agree, the target is within {cfg.max_z:.1f} std-devs, and (for full confidence) the drift is significant.
 
