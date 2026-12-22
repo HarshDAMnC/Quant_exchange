@@ -433,7 +433,13 @@ with tabs[2]:
                 f"Current pair eligibility: {'PASS' if signal['eligible'] else 'FAIL'}."
             )
 
-            if signal["position"] != 0:
+            if signal["action"].startswith("HOLD "):
+                st.info(
+                    f"{signal['action']}: maintain the existing two-leg position. "
+                    "Use the hedge ratio and share quantities from the original entry; the newly estimated rolling beta "
+                    "is a diagnostic, not an instruction to rebalance an already-open trade."
+                )
+            elif signal["position"] != 0:
                 side = int(signal["position"])
                 plan = PT.position_plan(
                     side,
