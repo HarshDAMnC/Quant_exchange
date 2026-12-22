@@ -84,8 +84,10 @@ with st.sidebar:
     min_corr = st.slider("Minimum absolute return correlation", 0.20, 0.95, 0.50, 0.05)
     coint_alpha = st.select_slider("Cointegration significance level", [0.01, 0.025, 0.05, 0.10], value=0.05)
     entry_z = st.slider("Entry z-score", 1.0, 3.5, 2.0, 0.1)
-    exit_z = st.slider("Exit z-score", 0.0, 1.0, 0.25, 0.05)
-    stop_z = st.slider("Stop z-score", 2.0, 5.0, 3.0, 0.1)
+    max_exit_z = min(1.0, entry_z - 0.1)
+    exit_z = st.slider("Exit z-score", 0.0, max_exit_z, min(0.25, max_exit_z), 0.05)
+    min_stop_z = entry_z + 0.1
+    stop_z = st.slider("Stop z-score", min_stop_z, 5.0, min(5.0, max(3.0, entry_z + 0.5)), 0.1)
     max_holding = st.slider("Maximum pair holding period (sessions)", 5, 60, 20)
     pair_cost = st.number_input("One-way pair execution cost (%)", 0.0, 1.0, 0.10, 0.025) / 100
     capital = st.number_input("Gross capital per trade / pair (₹)", 1000.0, 10000000.0, 100000.0, 5000.0)
@@ -612,6 +614,6 @@ A Time Series BUY is a directional long position in one stock. A Pairs LONG SPRE
 - Box–Jenkins differencing and p/q orders are identified on development data; test forecasts use only earlier observations and do not retune orders on the test set. Pair hedge ratios and z-score reference statistics use only data before the signal close.
 - Time-series backtest assumes next-open entry and same-session close exit. Pairs backtest assumes next-open execution and measures open-to-open returns for each held interval. Both deduct configured costs.
 - Correlation is not cointegration; cointegration is not a guarantee that a spread will revert. Both can break under structural changes.
-- ARMA forecasts on daily returns are often weak. If diagnostics fail, confidence intervals are wide, or the move does not clear costs, SKIP is the intended result.
+- ARIMA forecasts on daily returns are often weak. If diagnostics fail, confidence intervals are wide, or the move does not clear costs, SKIP is the intended result.
 - Results are historical research estimates, not proof of a persistent edge or a promise of future profits. Short-sale availability, financing, taxes, actual slippage and market impact may differ from the configured assumptions.
 """)
