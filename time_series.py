@@ -27,8 +27,8 @@ def session_log_returns(daily: pd.DataFrame) -> pd.Series:
     values = np.log(daily["close"].astype(float) / daily["open"].astype(float))
     values = values.replace([np.inf, -np.inf], np.nan).dropna()
     values.name = "session_log_return"
-    if len(values) < MIN_TRAIN:
-        raise ValueError(f"Need at least {MIN_TRAIN} valid sessions for Box-Jenkins ARIMA; found {len(values)}.")
+    if len(values) == 0:
+        raise ValueError("No valid open-to-close observations are available.")
     return values
 
 
